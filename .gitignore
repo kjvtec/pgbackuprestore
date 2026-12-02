@@ -1,0 +1,13 @@
+# never commit data, builds or archives
+*.dump
+*.backup
+*.sql
+*.exe
+*.7z
+*.zip
+*.csv
+build/
+dist/
+versions/
+__pycache__/
+*.spec
