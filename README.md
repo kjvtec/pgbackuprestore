@@ -22,7 +22,7 @@ python PgRestoreUI.py
 ## Build an exe
 ```powershell
 python -m pip install pyinstaller
-python -m PyInstaller --onefile --noconsole --name PgBackupRestore_v1.6 PgRestoreUI.py
+python -m PyInstaller --onefile --noconsole --name PgBackupRestore_v1.7 PgRestoreUI.py
 ```
 
 ## Notes

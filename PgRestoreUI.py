@@ -32,7 +32,7 @@ HOME = os.path.expanduser("~")
 DEFAULT_AWS_HOST = ""   # e.g. your-cluster.cluster-xxxxxxxx.<region>.rds.amazonaws.com
 PROTECTED_DBS = {"postgres", "template0", "template1", "rdsadmin"}
 SEP = "\x1f"
-APP_VERSION = "1.6"
+APP_VERSION = "1.7"
 
 COMPARE_SQL = """
 select n.nspname, c.relname,
@@ -121,24 +121,62 @@ class Throttle:
             self.fn(*a)
 
 
+def fmt_elapsed(seconds):
+    m, s = divmod(int(seconds), 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def installer_process():
+    """Name of a running PostgreSQL installer (postgresql-*.exe), or '' if none."""
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                             errors="replace", creationflags=NO_WINDOW, timeout=20).stdout
+    except Exception:
+        return ""
+    m = re.search(r'"(postgresql-[^"]*\.exe)"', out, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
 class PercentBar(tk.Canvas):
-    """Progress bar that prints the percentage in the middle."""
+    """Progress bar that prints the percentage in the middle.
+    pulse() shows a moving block for steps that report no percentage."""
 
     def __init__(self, master, width=320, height=22):
         super().__init__(master, width=width, height=height, highlightthickness=1,
                          highlightbackground="#8a8a8a", bg="#ececec")
         self.pct, self.label = 0.0, "0%"
+        self.pulsing, self.offset = False, 0.0
         self.bind("<Configure>", lambda e: self.draw())
 
     def set(self, pct, label=None):
+        self.pulsing = False
         self.pct = max(0.0, min(100.0, float(pct)))
         self.label = label if label is not None else f"{int(self.pct)}%"
         self.draw()
 
+    def pulse(self, label):
+        self.label = label
+        if not self.pulsing:
+            self.pulsing, self.offset = True, 0.0
+            self._tick()
+        else:
+            self.draw()
+
+    def _tick(self):
+        if not self.pulsing:
+            return
+        self.offset = (self.offset + 0.015) % 1.25
+        self.draw()
+        self.after(40, self._tick)
+
     def draw(self):
         self.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
-        self.create_rectangle(0, 0, int(w * self.pct / 100.0), h, fill="#7fcf86", outline="")
+        if self.pulsing:
+            x = (self.offset - 0.25) * w
+            self.create_rectangle(x, 0, x + 0.25 * w, h, fill="#7fcf86", outline="")
+        else:
+            self.create_rectangle(0, 0, int(w * self.pct / 100.0), h, fill="#7fcf86", outline="")
         self.create_text(w / 2, h / 2, text=self.label, fill="#111", font=("Segoe UI", 9, "bold"))
 
 
@@ -147,8 +185,11 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"PostgreSQL Backup / Restore / Compare  v{APP_VERSION}")
-        self.geometry("900x900")
-        self.minsize(820, 720)
+        # fit the window inside the screen (small laptops / scaled or remote desktops)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(900, sw - 40), min(900, sh - 90)
+        self.geometry(f"{w}x{h}+{max((sw - w) // 2, 0)}+0")
+        self.minsize(min(700, w), min(520, h))
         self.q = queue.Queue()
         self.busy = False
         self.buttons = []
@@ -204,7 +245,8 @@ class App(tk.Tk):
         # bottom area (log + progress) is packed first so the notebook gets the remaining space
         lf = ttk.Frame(self, padding=(12, 2, 12, 12))
         lf.pack(side="bottom", fill="x")
-        self.log = tk.Text(lf, height=9, wrap="none", font=("Consolas", 9), bg="#111", fg="#ddd")
+        log_lines = 9 if self.winfo_screenheight() >= 900 else 5     # smaller log on short screens
+        self.log = tk.Text(lf, height=log_lines, wrap="none", font=("Consolas", 9), bg="#111", fg="#ddd")
         self.log.pack(side="left", fill="x", expand=True)
         sb = ttk.Scrollbar(lf, command=self.log.yview)
         sb.pack(side="right", fill="y")
@@ -212,25 +254,58 @@ class App(tk.Tk):
 
         bar = ttk.Frame(self, padding=(12, 4, 12, 2))
         bar.pack(side="bottom", fill="x")
+        # status text on top, bar below it and starting at the left edge, so it stays visible
         self.lbl_run = ttk.Label(bar, text="พร้อมทำงาน")
-        self.lbl_run.pack(side="left")
+        self.lbl_run.pack(side="top", anchor="w")
         self.bar = PercentBar(bar, width=360)
-        self.bar.pack(side="right")
+        self.bar.pack(side="top", fill="x", pady=(2, 0))
 
         nb = ttk.Notebook(self)
         nb.pack(side="top", fill="both", expand=True, padx=12, pady=6)
-        self.tab_backup = ttk.Frame(nb, padding=10)
-        self.tab_restore = ttk.Frame(nb, padding=10)
+        self.tab_backup = self.scroll_tab(nb, "  Backup (จาก AWS)  ")
+        self.tab_restore = self.scroll_tab(nb, "  Restore (ลงเครื่องนี้)  ")
         self.tab_local = ttk.Frame(nb, padding=10)
         self.tab_cmp = ttk.Frame(nb, padding=10)
-        nb.add(self.tab_backup, text="  Backup (จาก AWS)  ")
-        nb.add(self.tab_restore, text="  Restore (ลงเครื่องนี้)  ")
         nb.add(self.tab_local, text="  ฐานข้อมูลในเครื่อง / ลบ  ")
         nb.add(self.tab_cmp, text="  เทียบข้อมูล AWS ↔ เครื่อง  ")
         self.build_backup(self.tab_backup)
         self.build_restore(self.tab_restore)
         self.build_local(self.tab_local)
         self.build_compare(self.tab_cmp)
+
+    def scroll_tab(self, nb, text):
+        """Add a notebook tab that gets a vertical scrollbar when its content does not fit."""
+        outer = ttk.Frame(nb)
+        bg = ttk.Style().lookup("TFrame", "background") or self.cget("bg")
+        canvas = tk.Canvas(outer, highlightthickness=0, bg=bg)
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(canvas, padding=10)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def refresh(_event=None):
+            canvas.itemconfigure(win, width=canvas.winfo_width())
+            need = inner.winfo_reqheight()
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), need))
+            if need > canvas.winfo_height() > 1:
+                if not vsb.winfo_ismapped():
+                    vsb.pack(side="right", fill="y", before=canvas)
+            elif vsb.winfo_ismapped():
+                vsb.pack_forget()
+                canvas.yview_moveto(0)
+
+        def wheel(event):
+            if vsb.winfo_ismapped():
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+        inner.bind("<Configure>", refresh)
+        canvas.bind("<Configure>", refresh)
+        outer.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", wheel))
+        outer.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        nb.add(outer, text=text)
+        inner.canvas, inner.outer = canvas, outer
+        return inner
 
     def row(self, parent, r, label, key, show=None, browse=None, width=46):
         pad = {"padx": 6, "pady": 3}
@@ -492,9 +567,32 @@ class App(tk.Tk):
 
     def install_worker(self, wg, pw):
         units = {"KB": 1 / 1024, "MB": 1, "GB": 1024}
+        state = {"installing": False, "has_pct": False}
+        stop = threading.Event()
+        t0 = time.time()
+
+        def ticker():
+            """Every second: show elapsed time, and while installing whether the installer is alive."""
+            n, proc = 0, ""
+            while not stop.wait(1.0):
+                el = fmt_elapsed(time.time() - t0)
+                if state["installing"]:
+                    if n % 5 == 0:
+                        proc = installer_process()
+                        if stop.is_set():
+                            break
+                        self.q.put(("status",
+                                    f"✔ ตัวติดตั้งยังทำงานอยู่: {proc}" if proc else
+                                    "ยังไม่พบ process ตัวติดตั้ง — ดู taskbar ว่ามีหน้าต่างขอสิทธิ์ (UAC) รอให้กด 'ใช่' หรือไม่"))
+                    n += 1
+                    self.pulse(f"กำลังติดตั้ง ...  เวลาผ่านไป {el}")
+                elif not state["has_pct"]:
+                    self.pulse(f"กำลังดาวน์โหลด ...  เวลาผ่านไป {el}")
+
         try:
             self.say("เริ่มดาวน์โหลดและติดตั้ง PostgreSQL 17 ผ่าน winget ... (อาจใช้เวลาหลายนาที)")
-            self.prog(1, "เริ่มดาวน์โหลด ...")
+            self.pulse("เริ่มดาวน์โหลด ...")
+            threading.Thread(target=ticker, daemon=True).start()
             args = [wg, "install", "--id", "PostgreSQL.PostgreSQL.17", "-e",
                     "--accept-package-agreements", "--accept-source-agreements",
                     "--override", f"--mode unattended --unattendedmodeui none --superpassword {pw} --serverport 5432"]
@@ -510,19 +608,21 @@ class App(tk.Tk):
                     done = float(m.group(1)) * units[m.group(2)]
                     total = float(m.group(3)) * units[m.group(4)] or 1
                     frac = min(done / total, 1.0)
-                    pct = 80 * frac
-                    self.prog(pct, f"ดาวน์โหลด {int(pct / 80 * 100)}%  ({m.group(1)} {m.group(2)} / {m.group(3)} {m.group(4)})")
-                    self.q.put(("status", s.replace("█", "#").replace("▒", ".")))
+                    state["has_pct"] = True
+                    self.prog(100 * frac, f"ดาวน์โหลด {int(100 * frac)}%  "
+                                          f"({m.group(1)} {m.group(2)} / {m.group(3)} {m.group(4)})")
                     if frac >= 1:
-                        self.prog(85, "กำลังติดตั้ง ...")
+                        state["installing"] = True
                     continue
                 if "█" in s or "▒" in s:
                     continue
                 if "Starting package install" in s:
-                    self.prog(85, "กำลังติดตั้ง ...")
+                    state["installing"] = True
                 tail.append(s)
                 self.say(s)
             p.wait()
+            stop.set()
+            self.say(f"ใช้เวลาทั้งหมด {fmt_elapsed(time.time() - t0)}")
             self.q.put(("status", ""))
             self.q.put(("detect", None))
             if p.returncode == 0 and find_bin():
@@ -534,6 +634,8 @@ class App(tk.Tk):
                                      "ถ้ากดปฏิเสธหน้าต่าง UAC ให้ลองใหม่\n\n" + "\n".join(tail[-6:])))
         except Exception as e:  # noqa
             self.q.put(("error", f"เกิดข้อผิดพลาด: {e}"))
+        finally:
+            stop.set()
 
     # ================= shared helpers =================
     def say(self, text):
@@ -541,6 +643,9 @@ class App(tk.Tk):
 
     def prog(self, pct, label=None):
         self.q.put(("prog", (pct, label)))
+
+    def pulse(self, label):
+        self.q.put(("prog", (None, label)))     # None = no percentage, animate instead
 
     def pump(self):
         logs, prog = [], None
@@ -599,7 +704,10 @@ class App(tk.Tk):
                 self.log.delete("1.0", f"{lines - 3000}.0")
             self.log.see("end")
         if prog is not None and self.busy:
-            self.bar.set(prog[0], prog[1])
+            if prog[0] is None and prog[1] is not None:
+                self.bar.pulse(prog[1])
+            elif prog[0] is not None:
+                self.bar.set(prog[0], prog[1])
         self.after(100, self.pump)
 
     def set_busy(self, on, text=""):
