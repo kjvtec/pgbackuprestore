@@ -29,6 +29,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 HOME = os.path.expanduser("~")
+FOLDER_FILE = os.path.join(HOME, ".pgbackuprestore_folders.txt")   # folders that backups were saved to
 DEFAULT_AWS_HOST = ""   # e.g. your-cluster.cluster-xxxxxxxx.<region>.rds.amazonaws.com
 SIT_HOST = ""   # server of the "Backup SIT" tab
 BACKUP_USER = ""
@@ -38,7 +39,7 @@ ENVS = {"b": {"name": "DEV", "color": "#1565c0"},
         "s": {"name": "SIT", "color": "#c62828"}}
 PROTECTED_DBS = {"postgres", "template0", "template1", "rdsadmin"}
 SEP = "\x1f"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 
 COMPARE_SQL = """
 select n.nspname, c.relname,
@@ -114,6 +115,53 @@ def parse_ver(s):
     if not m:
         return 0, ""
     return int(m.group(1)), m.group(0)
+
+
+def known_folders():
+    try:
+        with open(FOLDER_FILE, encoding="utf-8") as fh:
+            return [ln.strip() for ln in fh if ln.strip()]
+    except OSError:
+        return []
+
+
+def remember_folder(folder):
+    items = [folder] + [f for f in known_folders() if f != folder]
+    try:
+        with open(FOLDER_FILE, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(items[:10]) + "\n")
+    except OSError:
+        pass        # only a convenience
+
+
+def latest_dump(folders):
+    """Newest pg_dump custom-format file (.dump/.backup) in the folders, or ''."""
+    found = []
+    for folder in set(f for f in folders if f):
+        for pattern in ("*.dump", "*.backup"):
+            for path in glob.glob(os.path.join(glob.escape(folder), pattern)):
+                try:
+                    with open(path, "rb") as fh:
+                        if fh.read(5) == b"PGDMP":
+                            found.append((os.path.getmtime(path), path))
+                except OSError:
+                    pass
+    return os.path.normpath(max(found)[1]) if found else ""
+
+
+def dump_env(path):
+    """Which system a backup came from, judged by its file name."""
+    m = re.search(r"_(dev|sit)_", os.path.basename(path), re.IGNORECASE)
+    return m.group(1).upper() if m else "ไม่ระบุ DEV/SIT"
+
+
+def dump_info(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    when = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%d/%m/%Y %H:%M")
+    return f"[{dump_env(path)}]  สร้างเมื่อ {when}  •  ขนาด {human(st.st_size)}"
 
 
 class Throttle:
@@ -210,7 +258,8 @@ class App(tk.Tk):
         self.v = {
             "bin": tk.StringVar(value=find_bin()),
             # restore / local
-            "dump": tk.StringVar(value=os.path.join(HOME, "mydb_backup.dump")),
+            "dump": tk.StringVar(),
+            "auto_latest": tk.BooleanVar(value=True),
             "host": tk.StringVar(value="localhost"),
             "port": tk.StringVar(value="5432"),
             "admin": tk.StringVar(value="postgres"),
@@ -240,6 +289,8 @@ class App(tk.Tk):
                 p + "_out": tk.StringVar(value=os.path.join(HOME, f"{BACKUP_DB}_{tag}_{stamp}.dump")),
             })
         self.build()
+        self.v["dump"].trace_add("write", lambda *a: self.show_dump_info())
+        self.refresh_latest()
         self.detect()
         self.after(100, self.pump)
         self.after(600, self.vpn_loop)
@@ -287,6 +338,12 @@ class App(tk.Tk):
         self.build_restore(self.tab_restore)
         self.build_local(self.tab_local)
         self.build_compare(self.tab_cmp)
+
+        def tab_changed(_event):
+            if not self.busy and nb.select() == str(self.tab_restore.outer):
+                self.refresh_latest()
+
+        nb.bind("<<NotebookTabChanged>>", tab_changed)
 
     def scroll_tab(self, nb, text):
         """Add a notebook tab that gets a vertical scrollbar when its content does not fit."""
@@ -384,27 +441,33 @@ class App(tk.Tk):
     def build_restore(self, f):
         f.columnconfigure(1, weight=1)
         self.row(f, 0, "ไฟล์ Dump (.dump)", "dump", browse=self.pick_dump)
+        info = ttk.Frame(f)
+        info.grid(row=1, column=0, columnspan=3, sticky="we", padx=6)
+        ttk.Checkbutton(info, text="ใช้ไฟล์ Backup ล่าสุดเสมอ", variable=self.v["auto_latest"],
+                        command=self.refresh_latest).pack(side="left")
+        self.lbl_dump = ttk.Label(info, text="", font=("Segoe UI", 9, "bold"))
+        self.lbl_dump.pack(side="left", padx=12)
         ttk.Label(f, text="เซิร์ฟเวอร์ปลายทาง (เครื่องนี้เท่านั้น)", font=("Segoe UI", 9, "bold")).grid(
-            row=1, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 2))
-        self.row(f, 2, "Host", "host")
-        self.row(f, 3, "Port", "port", width=10)
-        self.row(f, 4, "Admin user", "admin")
-        self.row(f, 5, "Admin password", "adminpw", show="*")
+            row=2, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 2))
+        self.row(f, 3, "Host", "host")
+        self.row(f, 4, "Port", "port", width=10)
+        self.row(f, 5, "Admin user", "admin")
+        self.row(f, 6, "Admin password", "adminpw", show="*")
         ttk.Label(f, text="User / Database ที่จะสร้าง", font=("Segoe UI", 9, "bold")).grid(
-            row=6, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 2))
-        self.row(f, 7, "User ใหม่", "user")
-        self.row(f, 8, "Password ใหม่", "userpw", show="*")
-        self.row(f, 9, "Database", "db")
-        self.row(f, 10, "จำนวน jobs", "jobs", width=10)
+            row=7, column=0, columnspan=3, sticky="w", padx=6, pady=(8, 2))
+        self.row(f, 8, "User ใหม่", "user")
+        self.row(f, 9, "Password ใหม่", "userpw", show="*")
+        self.row(f, 10, "Database", "db")
+        self.row(f, 11, "จำนวน jobs", "jobs", width=10)
         ttk.Checkbutton(f, text="ถ้ามี database นี้อยู่แล้ว ให้ลบแล้วสร้างใหม่ (ข้อมูลเดิมในเครื่องจะหาย)",
-                        variable=self.v["drop"]).grid(row=11, column=0, columnspan=3, sticky="w", padx=6, pady=3)
+                        variable=self.v["drop"]).grid(row=12, column=0, columnspan=3, sticky="w", padx=6, pady=3)
         bb = ttk.Frame(f)
-        bb.grid(row=12, column=0, columnspan=3, sticky="w", pady=6)
+        bb.grid(row=13, column=0, columnspan=3, sticky="w", pady=6)
         self.add_btn(bb, "ทดสอบการเชื่อมต่อ", lambda: self.start_restore(False))
         self.add_btn(bb, "Restore", lambda: self.start_restore(True))
         self.lbl_ver_r = ttk.Label(f, text="Version: ยังไม่ได้ตรวจ (กด 'ทดสอบการเชื่อมต่อ' หรือ Restore)",
                                    wraplength=780, justify="left", foreground="#555")
-        self.lbl_ver_r.grid(row=13, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        self.lbl_ver_r.grid(row=14, column=0, columnspan=3, sticky="w", padx=6, pady=2)
 
     # ---- tab 3: local databases
     def build_local(self, f):
@@ -512,11 +575,28 @@ class App(tk.Tk):
             self.lbl_cmp.configure(text=f"ยังไม่ได้เทียบกับ {env['name']} — เทียบตาราง จำนวนคอลัมน์ "
                                         "และจำนวนแถว (นับจริง)", foreground="#555")
 
+    # ---- latest backup
+    def refresh_latest(self):
+        if self.v["auto_latest"].get():
+            folders = [HOME] + known_folders()
+            folders += [os.path.dirname(self.v[p + "_out"].get()) for p in ENVS]
+            self.v["dump"].set(latest_dump(folders))
+        self.show_dump_info()
+
+    def show_dump_info(self):
+        path = self.v["dump"].get()
+        text = dump_info(path) if path else ""
+        if not text:
+            text = "ยังไม่พบไฟล์ Backup — Backup ก่อน หรือกด 'เลือก...'"
+        self.lbl_dump.configure(text=text, foreground="#c62828" if "[SIT]" in text else
+                                "#1565c0" if "[DEV]" in text else "#555")
+
     # ---- pickers
     def pick_dump(self):
         p = filedialog.askopenfilename(title="เลือกไฟล์ dump",
                                        filetypes=[("pg_dump custom", "*.dump *.backup"), ("All", "*.*")])
         if p:
+            self.v["auto_latest"].set(False)     # a file chosen by hand stays chosen
             self.v["dump"].set(p)
 
     def pick_bin(self):
@@ -720,6 +800,8 @@ class App(tk.Tk):
                     (self.lbl_ver_r if which == "r" else self.lbl_ver[which]).configure(text=text, foreground=color)
                 elif kind == "setvar":
                     self.v[val[0]].set(val[1])
+                elif kind == "latest":
+                    self.refresh_latest()
                 elif kind == "dblist":
                     self.tree_db.delete(*self.tree_db.get_children())
                     for r in val:
@@ -1024,6 +1106,7 @@ class App(tk.Tk):
                 self.q.put(("error", f"pg_dump ล้มเหลว (exit code {rc}) ลบไฟล์ที่ไม่สมบูรณ์แล้ว\n\n" + o.strip()[-400:]))
                 return
 
+            remember_folder(os.path.dirname(out_file))
             self.say("[3] คำนวณ SHA-256 ...")
             size_b = os.path.getsize(out_file)
             h256, read = hashlib.sha256(), 0
@@ -1034,12 +1117,12 @@ class App(tk.Tk):
                     self.prog(95 + 5 * read / max(size_b, 1), f"{int(95 + 5 * read / max(size_b, 1))}%  (ตรวจไฟล์ ...)")
             self.say(f"    ไฟล์: {out_file}\n    ขนาด: {size_b:,} ไบต์ ({human(size_b)})\n    SHA-256: {h256.hexdigest().upper()}")
             if c["b_fmt"] == "custom":
-                self.q.put(("setvar", ("dump", out_file)))
+                self.q.put(("latest", None))
             self.prog(100, "100%")
             self.q.put(("status", ""))
             self.q.put(("done", f"Backup {c['env']} สำเร็จ\n\n{out_file}\nขนาด {human(size_b)}\n"
                                 f"SHA-256 อยู่ใน log ด้านล่าง"
-                                + ("\n\n(ตั้งเป็นไฟล์ในแท็บ Restore ให้แล้ว)" if c["b_fmt"] == "custom" else "")))
+                                + ("\n\n(แท็บ Restore จะดึงไฟล์ล่าสุดนี้ให้)" if c["b_fmt"] == "custom" else "")))
         except Exception as e:  # noqa
             self.q.put(("error", f"เกิดข้อผิดพลาด: {e}"))
 
@@ -1047,15 +1130,19 @@ class App(tk.Tk):
     def start_restore(self, do_restore):
         if self.busy:
             return
+        if do_restore:
+            self.refresh_latest()
         c = {k: v.get() for k, v in self.v.items()}
         err = self.validate_restore(c, do_restore)
         if err:
             messagebox.showwarning("ตรวจสอบข้อมูล", err)
             return
-        if do_restore and c["drop"]:
+        if do_restore:
+            warn = (f"\n\n⚠ database '{c['db']}' เดิมในเครื่อง (ถ้ามี) จะถูกลบแล้วสร้างใหม่" if c["drop"] else "")
             if not messagebox.askyesno(
-                    "ยืนยัน",
-                    f"จะลบ (ถ้ามี) และสร้าง database '{c['db']}' ใหม่บนเครื่องนี้ แล้ว restore\nดำเนินการต่อ?"):
+                    f"ยืนยัน Restore ({dump_env(c['dump'])})",
+                    f"Restore ไฟล์นี้ลงเครื่องนี้ใช่หรือไม่?\n\n{os.path.basename(c['dump'])}\n{dump_info(c['dump'])}\n"
+                    f"โฟลเดอร์: {os.path.dirname(c['dump'])}\n\nลง database: {c['db']}{warn}"):
                 return
         self.log.delete("1.0", "end")
         self.set_busy(True, "กำลัง Restore ..." if do_restore else "กำลังทดสอบ ...")
