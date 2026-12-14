@@ -30,10 +30,15 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 HOME = os.path.expanduser("~")
 DEFAULT_AWS_HOST = ""   # e.g. your-cluster.cluster-xxxxxxxx.<region>.rds.amazonaws.com
-SIT_HOST = ""   # second preset server used by the "Backup SIT" button
+SIT_HOST = ""   # server of the "Backup SIT" tab
+BACKUP_USER = ""
+BACKUP_DB = "mydb"
+# the two backup sources; the key is the prefix of that tab's variables
+ENVS = {"b": {"name": "DEV", "color": "#1565c0"},
+        "s": {"name": "SIT", "color": "#c62828"}}
 PROTECTED_DBS = {"postgres", "template0", "template1", "rdsadmin"}
 SEP = "\x1f"
-APP_VERSION = "1.8"
+APP_VERSION = "1.9"
 
 COMPARE_SQL = """
 select n.nspname, c.relname,
@@ -196,23 +201,13 @@ class App(tk.Tk):
         self.buttons = []
         self.local_ver = ""
         self.bin_path = ""
-        self.vpn_checking = False
+        self.vpn_checking = set()      # tabs with a check in flight
+        self.lbl_vpn, self.lbl_ver = {}, {}
         self.cmp_rows = []     # last compare result: list of dict rows
 
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
         self.v = {
             "bin": tk.StringVar(value=find_bin()),
-            # backup
-            "b_host": tk.StringVar(value=DEFAULT_AWS_HOST),
-            "b_port": tk.StringVar(value="5432"),
-            "b_user": tk.StringVar(value=""),
-            "b_pw": tk.StringVar(),
-            "b_db": tk.StringVar(value="mydb"),
-            "b_ssl": tk.StringVar(value="require"),
-            "b_fmt": tk.StringVar(value="custom"),
-            "b_schema": tk.BooleanVar(value=False),
-            "b_noown": tk.BooleanVar(value=True),
-            "b_out": tk.StringVar(value=os.path.join(HOME, f"mydb_{stamp}.dump")),
             # restore / local
             "dump": tk.StringVar(value=os.path.join(HOME, "mydb_backup.dump")),
             "host": tk.StringVar(value="localhost"),
@@ -227,6 +222,21 @@ class App(tk.Tk):
             # compare
             "only_diff": tk.BooleanVar(value=False),
         }
+        # backup: one independent set of fields per environment (b_* = DEV, s_* = SIT)
+        for p, host in (("b", DEFAULT_AWS_HOST), ("s", SIT_HOST)):
+            tag = ENVS[p]["name"].lower()
+            self.v.update({
+                p + "_host": tk.StringVar(value=host),
+                p + "_port": tk.StringVar(value="5432"),
+                p + "_user": tk.StringVar(value=BACKUP_USER),
+                p + "_pw": tk.StringVar(),
+                p + "_db": tk.StringVar(value=BACKUP_DB),
+                p + "_ssl": tk.StringVar(value="require"),
+                p + "_fmt": tk.StringVar(value="custom"),
+                p + "_schema": tk.BooleanVar(value=False),
+                p + "_noown": tk.BooleanVar(value=True),
+                p + "_out": tk.StringVar(value=os.path.join(HOME, f"{BACKUP_DB}_{tag}_{stamp}.dump")),
+            })
         self.build()
         self.detect()
         self.after(100, self.pump)
@@ -263,13 +273,15 @@ class App(tk.Tk):
 
         nb = ttk.Notebook(self)
         nb.pack(side="top", fill="both", expand=True, padx=12, pady=6)
-        self.tab_backup = self.scroll_tab(nb, "  Backup (จาก AWS)  ")
-        self.tab_restore = self.scroll_tab(nb, "  Restore (ลงเครื่องนี้)  ")
+        self.tab_backup = self.scroll_tab(nb, " Backup DEV ")
+        self.tab_sit = self.scroll_tab(nb, " Backup SIT ")
+        self.tab_restore = self.scroll_tab(nb, " Restore ")
         self.tab_local = ttk.Frame(nb, padding=10)
         self.tab_cmp = ttk.Frame(nb, padding=10)
-        nb.add(self.tab_local, text="  ฐานข้อมูลในเครื่อง / ลบ  ")
-        nb.add(self.tab_cmp, text="  เทียบข้อมูล AWS ↔ เครื่อง  ")
-        self.build_backup(self.tab_backup)
+        nb.add(self.tab_local, text=" DB ในเครื่อง / ลบ ")
+        nb.add(self.tab_cmp, text=" เทียบข้อมูล ")
+        self.build_backup(self.tab_backup, "b")
+        self.build_backup(self.tab_sit, "s")
         self.build_restore(self.tab_restore)
         self.build_local(self.tab_local)
         self.build_compare(self.tab_cmp)
@@ -323,48 +335,48 @@ class App(tk.Tk):
         self.buttons.append(b)
         return b
 
-    # ---- tab 1: backup
-    def build_backup(self, f):
+    # ---- tabs 1 and 2: backup (one tab per environment)
+    def build_backup(self, f, p):
+        env = ENVS[p]
         f.columnconfigure(1, weight=1)
-        self.row(f, 0, "โฟลเดอร์ PostgreSQL bin", "bin", browse=self.pick_bin)
+        tk.Label(f, text=f"Backup จาก AWS {env['name']}", bg=env["color"], fg="white",
+                 font=("Segoe UI", 13, "bold"), pady=4).grid(row=0, column=0, columnspan=3, sticky="we", padx=6, pady=(0, 4))
+        self.row(f, 1, "โฟลเดอร์ PostgreSQL bin", "bin", browse=self.pick_bin)
         vr = ttk.Frame(f)
-        vr.grid(row=1, column=0, columnspan=3, sticky="we", padx=6, pady=4)
+        vr.grid(row=2, column=0, columnspan=3, sticky="we", padx=6, pady=4)
         ttk.Label(vr, text="สถานะ VPN:", font=("Segoe UI", 9, "bold")).pack(side="left")
-        self.lbl_vpn = ttk.Label(vr, text="ยังไม่ได้ตรวจ", wraplength=560, justify="left")
-        self.lbl_vpn.pack(side="left", padx=6)
-        ttk.Button(vr, text="เช็ค VPN", command=self.vpn_check).pack(side="right")
-        self.row(f, 2, "Host (server ต้นทาง)", "b_host")
-        self.row(f, 3, "Port", "b_port", width=10)
-        self.row(f, 4, "User", "b_user")
-        self.row(f, 5, "Password", "b_pw", show="*")
-        self.row(f, 6, "Database", "b_db")
-        ttk.Label(f, text="SSL mode").grid(row=7, column=0, sticky="w", padx=6, pady=3)
-        ttk.Combobox(f, textvariable=self.v["b_ssl"], values=("require", "prefer", "disable"),
-                     width=12, state="readonly").grid(row=7, column=1, sticky="w", padx=6, pady=3)
-        ttk.Label(f, text="รูปแบบไฟล์").grid(row=8, column=0, sticky="w", padx=6, pady=3)
+        self.lbl_vpn[p] = ttk.Label(vr, text="ยังไม่ได้ตรวจ", wraplength=560, justify="left")
+        self.lbl_vpn[p].pack(side="left", padx=6)
+        ttk.Button(vr, text="เช็ค VPN", command=lambda: self.vpn_check(p)).pack(side="right")
+        self.row(f, 3, f"Host ของ {env['name']}", p + "_host", width=70)
+        self.row(f, 4, "Port", p + "_port", width=10)
+        self.row(f, 5, "User", p + "_user")
+        self.row(f, 6, f"Password ของ {env['name']}", p + "_pw", show="*")
+        self.row(f, 7, "Database", p + "_db")
+        ttk.Label(f, text="SSL mode").grid(row=8, column=0, sticky="w", padx=6, pady=3)
+        ttk.Combobox(f, textvariable=self.v[p + "_ssl"], values=("require", "prefer", "disable"),
+                     width=12, state="readonly").grid(row=8, column=1, sticky="w", padx=6, pady=3)
+        ttk.Label(f, text="รูปแบบไฟล์").grid(row=9, column=0, sticky="w", padx=6, pady=3)
         fm = ttk.Frame(f)
-        fm.grid(row=8, column=1, columnspan=2, sticky="w", padx=6)
+        fm.grid(row=9, column=1, columnspan=2, sticky="w", padx=6)
         ttk.Radiobutton(fm, text="Custom (.dump) — แนะนำ ใช้ pg_restore", value="custom",
-                        variable=self.v["b_fmt"], command=self.fix_ext).pack(anchor="w")
+                        variable=self.v[p + "_fmt"], command=lambda: self.fix_ext(p)).pack(anchor="w")
         ttk.Radiobutton(fm, text="Plain SQL (.sql) — เปิด/รันใน Navicat ได้", value="plain",
-                        variable=self.v["b_fmt"], command=self.fix_ext).pack(anchor="w")
-        ttk.Checkbutton(f, text="เฉพาะโครงสร้าง (ไม่เอาข้อมูล)", variable=self.v["b_schema"]).grid(
-            row=9, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+                        variable=self.v[p + "_fmt"], command=lambda: self.fix_ext(p)).pack(anchor="w")
+        ttk.Checkbutton(f, text="เฉพาะโครงสร้าง (ไม่เอาข้อมูล)", variable=self.v[p + "_schema"]).grid(
+            row=10, column=0, columnspan=3, sticky="w", padx=6, pady=2)
         ttk.Checkbutton(f, text="ไม่เอา owner / สิทธิ์ (--no-owner --no-acl) เหมาะกับการนำไปกู้ที่อื่น",
-                        variable=self.v["b_noown"]).grid(row=10, column=0, columnspan=3, sticky="w", padx=6, pady=2)
-        self.row(f, 11, "บันทึกไฟล์ไปที่", "b_out", browse=self.pick_out)
+                        variable=self.v[p + "_noown"]).grid(row=11, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        self.row(f, 12, "บันทึกไฟล์ไปที่", p + "_out", browse=lambda: self.pick_out(p))
         ttk.Label(f, text="* ต้องต่อ VPN ก่อน  |  ลดภาระ writer ได้ถ้าใช้ reader endpoint (…cluster-ro-…)",
-                  foreground="#555").grid(row=12, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+                  foreground="#555").grid(row=13, column=0, columnspan=3, sticky="w", padx=6, pady=2)
         bb = ttk.Frame(f)
-        bb.grid(row=13, column=0, columnspan=3, sticky="w", pady=6)
-        self.add_btn(bb, "ทดสอบการเชื่อมต่อ", lambda: self.start_backup(False))
-        self.add_btn(bb, "Backup", lambda: self.start_backup(True))
-        self.add_btn(bb, "Backup SIT", lambda: self.start_backup(True, SIT_HOST, "sit"))
-        ttk.Label(bb, text="SIT ใช้ Host ของ SIT เอง — User / Password / Database ใช้จากช่องด้านบน",
-                  foreground="#555").pack(side="left", padx=8)
-        self.lbl_ver_b = ttk.Label(f, text="Version: ยังไม่ได้ตรวจ (กด 'ทดสอบการเชื่อมต่อ')", wraplength=780,
-                                   justify="left", foreground="#555")
-        self.lbl_ver_b.grid(row=14, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        bb.grid(row=14, column=0, columnspan=3, sticky="w", pady=6)
+        self.add_btn(bb, f"ทดสอบการเชื่อมต่อ {env['name']}", lambda: self.start_backup(False, p))
+        self.add_btn(bb, f"Backup {env['name']}", lambda: self.start_backup(True, p))
+        self.lbl_ver[p] = ttk.Label(f, text="Version: ยังไม่ได้ตรวจ (กด 'ทดสอบการเชื่อมต่อ')", wraplength=780,
+                                    justify="left", foreground="#555")
+        self.lbl_ver[p].grid(row=15, column=0, columnspan=3, sticky="w", padx=6, pady=2)
 
     # ---- tab 2: restore
     def build_restore(self, f):
@@ -427,7 +439,7 @@ class App(tk.Tk):
         f.columnconfigure(0, weight=1)
         f.columnconfigure(1, weight=1)
         f.rowconfigure(3, weight=1)
-        fa = ttk.LabelFrame(f, text="AWS (ต้นทาง — อ่านอย่างเดียว)", padding=6)
+        fa = ttk.LabelFrame(f, text="AWS DEV (ค่าจากแท็บ Backup DEV — อ่านอย่างเดียว)", padding=6)
         fa.grid(row=0, column=0, sticky="nwe", padx=(0, 4))
         fa.columnconfigure(1, weight=1)
         for i, (lbl, key, show) in enumerate((("Host", "b_host", None), ("User", "b_user", None),
@@ -482,42 +494,42 @@ class App(tk.Tk):
         if p:
             self.v["bin"].set(p)
 
-    def pick_out(self):
-        plain = self.v["b_fmt"].get() == "plain"
-        p = filedialog.asksaveasfilename(
-            title="บันทึกไฟล์ backup", defaultextension=".sql" if plain else ".dump",
-            initialfile=os.path.basename(self.v["b_out"].get()),
+    def pick_out(self, p):
+        plain = self.v[p + "_fmt"].get() == "plain"
+        path = filedialog.asksaveasfilename(
+            title=f"บันทึกไฟล์ backup {ENVS[p]['name']}", defaultextension=".sql" if plain else ".dump",
+            initialfile=os.path.basename(self.v[p + "_out"].get()),
             filetypes=[("SQL", "*.sql")] if plain else [("pg_dump custom", "*.dump")])
-        if p:
-            self.v["b_out"].set(p)
+        if path:
+            self.v[p + "_out"].set(path)
 
-    def fix_ext(self):
-        p = self.v["b_out"].get()
-        root, ext = os.path.splitext(p)
+    def fix_ext(self, p):
+        root, ext = os.path.splitext(self.v[p + "_out"].get())
         if ext.lower() in (".dump", ".sql"):
-            self.v["b_out"].set(root + (".sql" if self.v["b_fmt"].get() == "plain" else ".dump"))
+            self.v[p + "_out"].set(root + (".sql" if self.v[p + "_fmt"].get() == "plain" else ".dump"))
 
     # ================= VPN indicator =================
     def vpn_loop(self):
         if not self.busy:
-            self.vpn_check()
+            for p in ENVS:
+                self.vpn_check(p)
         self.after(20000, self.vpn_loop)
 
-    def vpn_check(self):
-        if self.vpn_checking:
+    def vpn_check(self, p):
+        if p in self.vpn_checking:
             return
-        host, port = self.v["b_host"].get().strip(), self.v["b_port"].get().strip() or "5432"
+        host, port = self.v[p + "_host"].get().strip(), self.v[p + "_port"].get().strip() or "5432"
         if not host or not port.isdigit():
             return
         if host.lower() in LOCAL_HOSTS:
-            self.lbl_vpn.configure(text="Host เป็นเครื่องนี้ ไม่ต้องใช้ VPN", foreground="#555")
+            self.lbl_vpn[p].configure(text="Host เป็นเครื่องนี้ ไม่ต้องใช้ VPN", foreground="#555")
             return
-        self.vpn_checking = True
-        self.lbl_vpn.configure(text="กำลังตรวจสอบ VPN ...", foreground="#555")
+        self.vpn_checking.add(p)
+        self.lbl_vpn[p].configure(text="กำลังตรวจสอบ VPN ...", foreground="#555")
 
         def work():
             ok, kind, _ = tcp_check(host, port, timeout=4)
-            self.q.put(("vpn", (ok, kind, host, port)))
+            self.q.put(("vpn", (p, ok, kind, host, port)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -665,17 +677,17 @@ class App(tk.Tk):
                 elif kind == "detect":
                     self.detect()
                 elif kind == "vpn":
-                    self.vpn_checking = False
-                    ok, kd, hh, pp = val
+                    p, ok, kd, hh, pp = val
+                    self.vpn_checking.discard(p)
                     if ok:
-                        self.lbl_vpn.configure(text=f"✔ เข้าถึง {hh}:{pp} ได้ (VPN ต่ออยู่)", foreground="#0a7a2f")
+                        self.lbl_vpn[p].configure(text=f"✔ เข้าถึง {hh}:{pp} ได้ (VPN ต่ออยู่)", foreground="#0a7a2f")
                     else:
-                        self.lbl_vpn.configure(
+                        self.lbl_vpn[p].configure(
                             text=f"✖ ยังไม่ได้ต่อ VPN หรือเข้า {hh}:{pp} ไม่ได้ — เปิด OpenVPN แล้วกด Connect",
                             foreground="#b00020")
                 elif kind == "verinfo":
                     which, text, color = val
-                    (self.lbl_ver_b if which == "b" else self.lbl_ver_r).configure(text=text, foreground=color)
+                    (self.lbl_ver_r if which == "r" else self.lbl_ver[which]).configure(text=text, foreground=color)
                 elif kind == "setvar":
                     self.v[val[0]].set(val[1])
                 elif kind == "dblist":
@@ -760,46 +772,89 @@ class App(tk.Tk):
         return None
 
     # ================= BACKUP =================
-    def start_backup(self, do_backup, host=None, tag=""):
-        """host/tag: back up a preset environment (e.g. SIT) without changing the Host field."""
+    def start_backup(self, do_backup, p="b"):
+        """p: which backup tab (key of ENVS). The worker always reads the b_* names."""
         if self.busy:
             return
-        c = {k: v.get() for k, v in self.v.items()}
-        if host is not None:
-            c["b_host"] = host
-            ext = ".sql" if c["b_fmt"] == "plain" else ".dump"
-            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
-            folder = os.path.dirname(c["b_out"]) or HOME
-            c["b_out"] = os.path.join(folder, f"{c['b_db'].strip()}_{tag}_{stamp}{ext}")
+        name = ENVS[p]["name"]
+        allv = {k: v.get() for k, v in self.v.items()}
+        c = dict(allv)
+        for k, v in allv.items():
+            if k.startswith(p + "_"):
+                c["b_" + k[len(p) + 1:]] = v
+        c["env"], c["p"] = name, p
+        other = [e["name"] for k, e in ENVS.items() if k != p]
         err = self.check_bin(("psql.exe", "pg_dump.exe"))
         if not err:
             if not c["b_host"].strip():
-                err = "กรอก Host"
+                err = f"กรอก Host ของ {name}"
+            elif any(re.search(rf"[-.]{o}[-.]", c["b_host"], re.IGNORECASE) for o in other):
+                err = (f"นี่คือแท็บ Backup {name} แต่ Host เป็นของ {'/'.join(other)}\n\n{c['b_host']}\n\n"
+                       "ตรวจ Host หรือไปใช้แท็บที่ตรงกัน")
             elif not c["b_port"].strip().isdigit():
                 err = "Port ต้องเป็นตัวเลข"
             elif not c["b_user"].strip() or not c["b_db"].strip():
                 err = "กรอก User และ Database"
             elif not c["b_pw"]:
-                err = "กรอก Password"
+                err = f"กรอก Password ของ {name}"
             elif do_backup:
                 out_dir = os.path.dirname(os.path.abspath(c["b_out"]))
                 if not c["b_out"].strip() or not os.path.isdir(out_dir):
                     err = "โฟลเดอร์ปลายทางของไฟล์ไม่มีอยู่"
         if err:
-            messagebox.showwarning("ตรวจสอบข้อมูล", err)
+            messagebox.showwarning(f"ตรวจสอบข้อมูล ({name})", err)
             return
         if do_backup:
+            if not self.confirm_backup(c, p):
+                return
             if os.path.exists(c["b_out"]) and not messagebox.askyesno(
                     "ไฟล์มีอยู่แล้ว", f"{c['b_out']}\nมีอยู่แล้ว เขียนทับหรือไม่?"):
                 return
-            if not messagebox.askyesno(
-                    "ยืนยัน",
-                    f"Backup (อ่านอย่างเดียว ไม่แก้ข้อมูลต้นทาง)\n\nจาก: {c['b_host']}\nDatabase: {c['b_db']}\n"
-                    f"ไปที่: {c['b_out']}\n\nดำเนินการต่อ?"):
-                return
         self.log.delete("1.0", "end")
-        self.set_busy(True, "กำลัง Backup ..." if do_backup else "กำลังทดสอบ ...")
+        self.set_busy(True, f"กำลัง Backup {name} ..." if do_backup else f"กำลังทดสอบ {name} ...")
+        self.say(f"=== {name} ===")
         threading.Thread(target=self.backup_worker, args=(c, do_backup), daemon=True).start()
+
+    def confirm_backup(self, c, p):
+        """Modal 'are you sure this is the right server' window. Cancel is the default."""
+        env = ENVS[p]
+        win = tk.Toplevel(self)
+        win.title(f"ยืนยัน Backup {env['name']}")
+        win.resizable(False, False)
+        win.transient(self)
+        answer = tk.BooleanVar(value=False)
+        tk.Label(win, text=f"คุณยืนยันที่จะ Backup {env['name']} ใช่หรือไม่?", bg=env["color"], fg="white",
+                 font=("Segoe UI", 16, "bold"), padx=24, pady=16).pack(fill="x")
+        body = ttk.Frame(win, padding=16)
+        body.pack(fill="both")
+        for i, (label, value) in enumerate((("ระบบ", env["name"]), ("Host", c["b_host"].strip()),
+                                            ("Database", c["b_db"].strip()), ("User", c["b_user"].strip()),
+                                            ("บันทึกไปที่", c["b_out"]))):
+            ttk.Label(body, text=label, font=("Segoe UI", 9, "bold")).grid(row=i, column=0, sticky="nw", padx=(0, 12), pady=2)
+            ttk.Label(body, text=value, wraplength=600, justify="left").grid(row=i, column=1, sticky="w", pady=2)
+        ttk.Label(body, text="(อ่านข้อมูลอย่างเดียว ไม่แก้ข้อมูลต้นทาง)", foreground="#555").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        bb = ttk.Frame(win, padding=(16, 0, 16, 16))
+        bb.pack(fill="x")
+
+        def close(ok):
+            answer.set(ok)
+            win.destroy()
+
+        cancel = ttk.Button(bb, text="ยกเลิก", command=lambda: close(False))
+        cancel.pack(side="right", padx=4)
+        yes = ttk.Button(bb, text=f"ใช่, Backup {env['name']}", command=lambda: close(True))
+        yes.pack(side="right", padx=4)
+        win.bind("<Escape>", lambda e: close(False))
+        cancel.bind("<Return>", lambda e: close(False))     # Enter only acts on the focused button
+        yes.bind("<Return>", lambda e: close(True))
+        win.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_reqwidth()) // 2
+        win.geometry(f"+{max(x, 0)}+{max(self.winfo_rooty() + 80, 0)}")
+        win.grab_set()
+        cancel.focus_set()
+        self.wait_window(win)
+        return answer.get()
 
     def backup_worker(self, c, do_backup):
         try:
@@ -814,7 +869,7 @@ class App(tk.Tk):
             if h.lower() not in LOCAL_HOSTS:
                 self.say(f"[0] ตรวจการเข้าถึง {h}:{port} (VPN) ...")
                 ok, kind, detail = tcp_check(h, port, timeout=6)
-                self.q.put(("vpn", (ok, kind, h, port)))
+                self.q.put(("vpn", (c["p"], ok, kind, h, port)))
                 if not ok:
                     self.q.put(("error", vpn_message(h, port, kind)))
                     return
@@ -871,7 +926,7 @@ class App(tk.Tk):
                 if ready and ready != "ทำงานอยู่" and level == "ok":
                     level = "warn"
             color = {"ok": "#0a7a2f", "warn": "#b36b00", "error": "#b00020"}[level]
-            self.q.put(("verinfo", ("b", "\n".join(lines), color)))
+            self.q.put(("verinfo", (c["p"], "\n".join(lines), color)))
             for ln in lines:
                 self.say("    " + ln)
             if client_major < server_major:
@@ -881,7 +936,7 @@ class App(tk.Tk):
             if not do_backup:
                 extra = "\n\n⚠ " + lines[-1][2:] if level == "warn" else ""
                 self.prog(100, "100%")
-                self.q.put(("done", f"เชื่อมต่อสำเร็จ (VPN OK)\nAWS: PostgreSQL {server_ver} / ขนาด {size.strip()}\n"
+                self.q.put(("done", f"เชื่อมต่อ {c['env']} สำเร็จ (VPN OK)\nAWS: PostgreSQL {server_ver} / ขนาด {size.strip()}\n"
                                     f"pg_dump: {client_ver} — ใช้ได้" + extra))
                 return
 
@@ -945,7 +1000,7 @@ class App(tk.Tk):
                 self.q.put(("setvar", ("dump", out_file)))
             self.prog(100, "100%")
             self.q.put(("status", ""))
-            self.q.put(("done", f"Backup สำเร็จ\n\n{out_file}\nขนาด {human(size_b)}\n"
+            self.q.put(("done", f"Backup {c['env']} สำเร็จ\n\n{out_file}\nขนาด {human(size_b)}\n"
                                 f"SHA-256 อยู่ใน log ด้านล่าง"
                                 + ("\n\n(ตั้งเป็นไฟล์ในแท็บ Restore ให้แล้ว)" if c["b_fmt"] == "custom" else "")))
         except Exception as e:  # noqa
@@ -1241,7 +1296,7 @@ class App(tk.Tk):
             if ah.lower() not in LOCAL_HOSTS:
                 self.say(f"[0] ตรวจการเข้าถึง {ah}:{ap} (VPN) ...")
                 ok, kind, _ = tcp_check(ah, ap, timeout=6)
-                self.q.put(("vpn", (ok, kind, ah, ap)))
+                self.q.put(("vpn", ("b", ok, kind, ah, ap)))
                 if not ok:
                     self.q.put(("error", vpn_message(ah, ap, kind)))
                     return
