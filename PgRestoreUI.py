@@ -38,7 +38,7 @@ ENVS = {"b": {"name": "DEV", "color": "#1565c0"},
         "s": {"name": "SIT", "color": "#c62828"}}
 PROTECTED_DBS = {"postgres", "template0", "template1", "rdsadmin"}
 SEP = "\x1f"
-APP_VERSION = "1.9"
+APP_VERSION = "2.0"
 
 COMPARE_SQL = """
 select n.nspname, c.relname,
@@ -204,6 +204,7 @@ class App(tk.Tk):
         self.vpn_checking = set()      # tabs with a check in flight
         self.lbl_vpn, self.lbl_ver = {}, {}
         self.cmp_rows = []     # last compare result: list of dict rows
+        self.cmp_name = "DEV"  # environment that result came from
 
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
         self.v = {
@@ -221,6 +222,7 @@ class App(tk.Tk):
             "drop": tk.BooleanVar(value=True),
             # compare
             "only_diff": tk.BooleanVar(value=False),
+            "cmp_env": tk.StringVar(value="b"),     # which AWS to compare with: key of ENVS
         }
         # backup: one independent set of fields per environment (b_* = DEV, s_* = SIT)
         for p, host in (("b", DEFAULT_AWS_HOST), ("s", SIT_HOST)):
@@ -439,13 +441,25 @@ class App(tk.Tk):
         f.columnconfigure(0, weight=1)
         f.columnconfigure(1, weight=1)
         f.rowconfigure(3, weight=1)
-        fa = ttk.LabelFrame(f, text="AWS DEV (ค่าจากแท็บ Backup DEV — อ่านอย่างเดียว)", padding=6)
+        fa = ttk.LabelFrame(f, text="AWS ต้นทาง (อ่านอย่างเดียว)", padding=6)
         fa.grid(row=0, column=0, sticky="nwe", padx=(0, 4))
         fa.columnconfigure(1, weight=1)
-        for i, (lbl, key, show) in enumerate((("Host", "b_host", None), ("User", "b_user", None),
-                                              ("Password", "b_pw", "*"), ("Database", "b_db", None))):
+        pick = ttk.Frame(fa)
+        pick.grid(row=0, column=0, columnspan=2, sticky="we", pady=(0, 4))
+        ttk.Label(pick, text="เทียบกับ:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=4)
+        for p, env in ENVS.items():
+            rb = ttk.Radiobutton(pick, text=env["name"], value=p, variable=self.v["cmp_env"],
+                                 command=self.cmp_env_changed)
+            rb.pack(side="left", padx=4)
+            self.buttons.append(rb)      # locked while a job is running
+        self.lbl_cmp_env = tk.Label(pick, fg="white", font=("Segoe UI", 9, "bold"), padx=8)
+        self.lbl_cmp_env.pack(side="left", fill="x", expand=True, padx=4)
+        self.cmp_entries = {}
+        for i, (lbl, key, show) in enumerate((("Host", "host", None), ("User", "user", None),
+                                              ("Password", "pw", "*"), ("Database", "db", None)), start=1):
             ttk.Label(fa, text=lbl).grid(row=i, column=0, sticky="w", padx=4, pady=2)
-            ttk.Entry(fa, textvariable=self.v[key], show=show or "").grid(row=i, column=1, sticky="we", padx=4, pady=2)
+            self.cmp_entries[key] = ttk.Entry(fa, show=show or "")
+            self.cmp_entries[key].grid(row=i, column=1, sticky="we", padx=4, pady=2)
         fl = ttk.LabelFrame(f, text="เครื่องนี้ (localhost)", padding=6)
         fl.grid(row=0, column=1, sticky="nwe", padx=(4, 0))
         fl.columnconfigure(1, weight=1)
@@ -473,6 +487,7 @@ class App(tk.Tk):
             self.tree_cmp.column(c, width=w, anchor=a)
         self.tree_cmp.tag_configure("diff", background="#ffd9d9")
         self.tree_cmp.tag_configure("only", background="#ffedb8")
+        self.cmp_env_changed()
         sb = ttk.Scrollbar(tf, command=self.tree_cmp.yview)
         self.tree_cmp.configure(yscrollcommand=sb.set)
         self.tree_cmp.pack(side="left", fill="both", expand=True)
@@ -481,6 +496,21 @@ class App(tk.Tk):
                           "การนับแถวจริงอาจใช้เวลานานถ้าตารางใหญ่",
                   foreground="#555", wraplength=820, justify="left").grid(row=4, column=0, columnspan=2,
                                                                           sticky="w", padx=4, pady=2)
+
+    def cmp_env_changed(self):
+        """Point the compare fields at the chosen environment and drop the other one's result."""
+        p = self.v["cmp_env"].get()
+        env = ENVS[p]
+        for key, entry in self.cmp_entries.items():
+            entry.configure(textvariable=self.v[f"{p}_{key}"])
+        self.lbl_cmp_env.configure(text=f"AWS {env['name']}", bg=env["color"])
+        if hasattr(self, "tree_cmp"):
+            self.tree_cmp.heading("aws", text=f"แถว {env['name']}")
+            self.tree_cmp.heading("ac", text=f"คอลัมน์ {env['name']}")
+            self.cmp_rows, self.cmp_name = [], env["name"]
+            self.render_compare()
+            self.lbl_cmp.configure(text=f"ยังไม่ได้เทียบกับ {env['name']} — เทียบตาราง จำนวนคอลัมน์ "
+                                        "และจำนวนแถว (นับจริง)", foreground="#555")
 
     # ---- pickers
     def pick_dump(self):
@@ -772,6 +802,15 @@ class App(tk.Tk):
         return None
 
     # ================= BACKUP =================
+    def wrong_env(self, p, host):
+        """Error text if the host name clearly belongs to the other environment, else None."""
+        name = ENVS[p]["name"]
+        other = [e["name"] for k, e in ENVS.items() if k != p]
+        if any(re.search(rf"[-.]{o}[-.]", host, re.IGNORECASE) for o in other):
+            return (f"เลือก {name} อยู่ แต่ Host เป็นของ {'/'.join(other)}\n\n{host}\n\n"
+                    "ตรวจ Host หรือเลือกให้ตรงกัน")
+        return None
+
     def start_backup(self, do_backup, p="b"):
         """p: which backup tab (key of ENVS). The worker always reads the b_* names."""
         if self.busy:
@@ -783,14 +822,12 @@ class App(tk.Tk):
             if k.startswith(p + "_"):
                 c["b_" + k[len(p) + 1:]] = v
         c["env"], c["p"] = name, p
-        other = [e["name"] for k, e in ENVS.items() if k != p]
         err = self.check_bin(("psql.exe", "pg_dump.exe"))
         if not err:
             if not c["b_host"].strip():
                 err = f"กรอก Host ของ {name}"
-            elif any(re.search(rf"[-.]{o}[-.]", c["b_host"], re.IGNORECASE) for o in other):
-                err = (f"นี่คือแท็บ Backup {name} แต่ Host เป็นของ {'/'.join(other)}\n\n{c['b_host']}\n\n"
-                       "ตรวจ Host หรือไปใช้แท็บที่ตรงกัน")
+            elif self.wrong_env(p, c["b_host"].strip()):
+                err = self.wrong_env(p, c["b_host"].strip())
             elif not c["b_port"].strip().isdigit():
                 err = "Port ต้องเป็นตัวเลข"
             elif not c["b_user"].strip() or not c["b_db"].strip():
@@ -1271,21 +1308,30 @@ class App(tk.Tk):
         if self.busy:
             return
         c = {k: v.get() for k, v in self.v.items()}
+        p = c["cmp_env"]
+        name = ENVS[p]["name"]
+        for key in ("host", "port", "user", "pw", "db", "ssl"):
+            c["b_" + key] = c[f"{p}_{key}"]
+        c["env"], c["p"] = name, p
         err = self.check_bin(("psql.exe",))
         if not err:
             if c["host"].strip().lower() not in LOCAL_HOSTS:
                 err = "ฝั่งเครื่องนี้ต้องเป็น localhost / 127.0.0.1"
             elif not c["b_host"].strip() or not c["b_user"].strip() or not c["b_db"].strip():
-                err = "กรอก Host / User / Database ฝั่ง AWS"
+                err = f"กรอก Host / User / Database ของ {name}"
+            elif self.wrong_env(p, c["b_host"].strip()):
+                err = self.wrong_env(p, c["b_host"].strip())
             elif not c["b_pw"]:
-                err = "กรอก Password ฝั่ง AWS"
+                err = f"กรอก Password ของ {name}"
             elif not c["userpw"] or not c["user"].strip() or not c["db"].strip():
                 err = "กรอก User / Password / Database ฝั่งเครื่องนี้"
         if err:
             messagebox.showwarning("ตรวจสอบข้อมูล", err)
             return
         self.log.delete("1.0", "end")
-        self.set_busy(True, "กำลังเทียบข้อมูล ...")
+        self.cmp_name = name
+        self.say(f"=== เทียบกับ AWS {name} ===")
+        self.set_busy(True, f"กำลังเทียบข้อมูลกับ {name} ...")
         threading.Thread(target=self.compare_worker, args=(c,), daemon=True).start()
 
     def compare_worker(self, c):
@@ -1296,7 +1342,7 @@ class App(tk.Tk):
             if ah.lower() not in LOCAL_HOSTS:
                 self.say(f"[0] ตรวจการเข้าถึง {ah}:{ap} (VPN) ...")
                 ok, kind, _ = tcp_check(ah, ap, timeout=6)
-                self.q.put(("vpn", ("b", ok, kind, ah, ap)))
+                self.q.put(("vpn", (c["p"], ok, kind, ah, ap)))
                 if not ok:
                     self.q.put(("error", vpn_message(ah, ap, kind)))
                     return
@@ -1364,7 +1410,7 @@ class App(tk.Tk):
             tot_a = sum(v[1] for v in aws.values())
             tot_l = sum(v[1] for v in loc.values())
             all_ok = n_ok == len(rows)
-            summary = (f"{'✔ ข้อมูลตรงกันทั้งหมด' if all_ok else '⚠ พบความแตกต่าง'}  |  ตาราง AWS {len(aws):,} / "
+            summary = (f"[{c['env']}]  {'✔ ข้อมูลตรงกันทั้งหมด' if all_ok else '⚠ พบความแตกต่าง'}  |  ตาราง AWS {len(aws):,} / "
                        f"เครื่อง {len(loc):,}  |  ตรงกัน {n_ok:,}  แถวต่าง {n_rows:,}  คอลัมน์ต่าง {n_cols:,}  "
                        f"เฉพาะ AWS {n_oa:,}  เฉพาะเครื่อง {n_ol:,}  |  แถวรวม AWS {tot_a:,} / เครื่อง {tot_l:,}",
                        "#0a7a2f" if all_ok else "#b36b00")
@@ -1398,12 +1444,13 @@ class App(tk.Tk):
             return
         p = filedialog.asksaveasfilename(
             title="บันทึกผลเทียบ", defaultextension=".csv",
-            initialfile=f"compare_{datetime.datetime.now():%Y%m%d_%H%M}.csv", filetypes=[("CSV", "*.csv")])
+            initialfile=f"compare_{self.cmp_name.lower()}_{datetime.datetime.now():%Y%m%d_%H%M}.csv", filetypes=[("CSV", "*.csv")])
         if not p:
             return
         with open(p, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            w.writerow(["table", "aws_rows", "local_rows", "diff", "aws_columns", "local_columns", "status"])
+            env = self.cmp_name.lower()
+            w.writerow(["table", f"{env}_rows", "local_rows", "diff", f"{env}_columns", "local_columns", "status"])
             for r in self.cmp_rows:
                 w.writerow([r["table"], r["aws"], r["loc"], r["diff"], r["ac"], r["lc"], r["st"]])
         messagebox.showinfo("บันทึกแล้ว", p)
