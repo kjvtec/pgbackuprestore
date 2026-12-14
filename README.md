@@ -19,10 +19,13 @@ python PgRestoreUI.py
 ```
 (or double-click `Run_PgRestoreUI.bat`)
 
+## Code layout
+`PgRestoreUI.py` starts the app; `pgtool/` holds one module per tab (backup, restore, localdb, compare), plus install, vpn, config and shared helpers.
+
 ## Build an exe
 ```powershell
 python -m pip install pyinstaller
-python -m PyInstaller --onefile --noconsole --name PgBackupRestore_v2.1 PgRestoreUI.py
+python -m PyInstaller --onefile --noconsole --name PgBackupRestore_v2.2 PgRestoreUI.py
 ```
 
 ## Notes
