@@ -30,9 +30,10 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 HOME = os.path.expanduser("~")
 DEFAULT_AWS_HOST = ""   # e.g. your-cluster.cluster-xxxxxxxx.<region>.rds.amazonaws.com
+SIT_HOST = ""   # second preset server used by the "Backup SIT" button
 PROTECTED_DBS = {"postgres", "template0", "template1", "rdsadmin"}
 SEP = "\x1f"
-APP_VERSION = "1.7"
+APP_VERSION = "1.8"
 
 COMPARE_SQL = """
 select n.nspname, c.relname,
@@ -358,6 +359,9 @@ class App(tk.Tk):
         bb.grid(row=13, column=0, columnspan=3, sticky="w", pady=6)
         self.add_btn(bb, "ทดสอบการเชื่อมต่อ", lambda: self.start_backup(False))
         self.add_btn(bb, "Backup", lambda: self.start_backup(True))
+        self.add_btn(bb, "Backup SIT", lambda: self.start_backup(True, SIT_HOST, "sit"))
+        ttk.Label(bb, text="SIT ใช้ Host ของ SIT เอง — User / Password / Database ใช้จากช่องด้านบน",
+                  foreground="#555").pack(side="left", padx=8)
         self.lbl_ver_b = ttk.Label(f, text="Version: ยังไม่ได้ตรวจ (กด 'ทดสอบการเชื่อมต่อ')", wraplength=780,
                                    justify="left", foreground="#555")
         self.lbl_ver_b.grid(row=14, column=0, columnspan=3, sticky="w", padx=6, pady=2)
@@ -756,10 +760,17 @@ class App(tk.Tk):
         return None
 
     # ================= BACKUP =================
-    def start_backup(self, do_backup):
+    def start_backup(self, do_backup, host=None, tag=""):
+        """host/tag: back up a preset environment (e.g. SIT) without changing the Host field."""
         if self.busy:
             return
         c = {k: v.get() for k, v in self.v.items()}
+        if host is not None:
+            c["b_host"] = host
+            ext = ".sql" if c["b_fmt"] == "plain" else ".dump"
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+            folder = os.path.dirname(c["b_out"]) or HOME
+            c["b_out"] = os.path.join(folder, f"{c['b_db'].strip()}_{tag}_{stamp}{ext}")
         err = self.check_bin(("psql.exe", "pg_dump.exe"))
         if not err:
             if not c["b_host"].strip():
